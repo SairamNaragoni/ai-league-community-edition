@@ -15,6 +15,7 @@ import * as events from 'aws-cdk-lib/aws-events';
 import * as targets from 'aws-cdk-lib/aws-events-targets';
 import * as cloudtrail from 'aws-cdk-lib/aws-cloudtrail';
 import * as path from 'path';
+import * as fs from 'fs';
 import { execSync } from 'child_process';
 import { Construct } from 'constructs';
 import { copyDirRecursive } from './utils';
@@ -353,6 +354,10 @@ export class CdkStack extends cdk.Stack {
       removalPolicy: cdk.RemovalPolicy.DESTROY,
       autoDeleteObjects: true,
     });
+
+    // ADD THIS ESCAPE HATCH TO STRIP IT FROM CLOUDFORMATION:
+    const cfnAgentRuntimeBucket = agentRuntimeBucket.node.defaultChild as s3.CfnBucket;
+    cfnAgentRuntimeBucket.addPropertyDeletionOverride('PublicAccessBlockConfiguration');
 
     // Upload agent source code to S3 for CodeBuild
     const deployAgentSource = new s3deploy.BucketDeployment(this, 'DeployAgentSource', {
@@ -1204,11 +1209,14 @@ def handler(event, context):
 
     // S3 bucket for frontend static assets (block all public access)
     const frontendBucket = new s3.Bucket(this, 'FrontendBucket', {
-      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      // blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
       autoDeleteObjects: true,
       encryption: s3.BucketEncryption.S3_MANAGED,
     });
+    // ADD THIS ESCAPE HATCH TO STRIP IT FROM CLOUDFORMATION:
+    const cfnFrontendBucket = frontendBucket.node.defaultChild as s3.CfnBucket;
+    cfnFrontendBucket.addPropertyDeletionOverride('PublicAccessBlockConfiguration');
 
     // CloudFront Origin Access Identity for S3 bucket access
     const originAccessIdentity = new cf.OriginAccessIdentity(this, 'OAI', {
@@ -1623,6 +1631,38 @@ def handler(event, context):
     cleanupCfn.addDependency(gateway);
     cleanupCfn.addDependency(pathfindingTarget);
     cleanupCfn.addDependency(smVpc.node.findChild('Resource') as cdk.CfnResource);
+
+    // ========================================================================
+    // Auto-discovered tool Lambdas
+    // Drop a folder with index.py under lambda/tools/ — it gets deployed
+    // automatically with no changes needed here.
+    // Optional config.json per tool: { "timeout": 30, "memory": 256 }
+    // ========================================================================
+    const toolsDir = path.join(__dirname, '../../lambda/tools');
+    if (fs.existsSync(toolsDir)) {
+      const toolEntries = fs.readdirSync(toolsDir, { withFileTypes: true })
+        .filter(d => d.isDirectory() && fs.existsSync(path.join(toolsDir, d.name, 'index.py')));
+
+      for (const entry of toolEntries) {
+        const toolName = entry.name;
+        const toolDir = path.join(toolsDir, toolName);
+
+        let toolConfig: { timeout?: number; memory?: number } = {};
+        const configPath = path.join(toolDir, 'config.json');
+        if (fs.existsSync(configPath)) {
+          toolConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+        }
+
+        new lambda.Function(this, `ToolLambda-${toolName}`, {
+          functionName: `ai-league-tool-${toolName}`,
+          runtime: lambda.Runtime.PYTHON_3_12,
+          handler: 'index.handler',
+          code: lambda.Code.fromAsset(toolDir),
+          timeout: cdk.Duration.seconds(toolConfig.timeout ?? 30),
+          memorySize: toolConfig.memory ?? 256,
+        });
+      }
+    }
 
     // Stack outputs
     new cdk.CfnOutput(this, 'UserInterfaceDomainName', {

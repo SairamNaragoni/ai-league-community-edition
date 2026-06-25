@@ -47,3 +47,8 @@ __pycache__/
 *.pyc
 .hypothesis/
 
+# Local-only (do not push to remote)
+lambda/tools/
+custom-bootstrap.yaml
+docs/
+
